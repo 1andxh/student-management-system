@@ -28,14 +28,19 @@ just states intent so it isn't lost in later sessions.
 
 ## Running it
 
-Everything runs via Docker Compose, from a WSL shell (host port-publishing
-to Windows is broken on this machine's WSL Docker install — unrelated to
-this project — so commands below assume you're already inside WSL, in this
-project directory):
+The backend (API and both Postgres databases) runs in Docker Compose. On
+macOS with Colima, that needs the `docker-buildx` plugin, and Docker's CLI
+pointed at Homebrew's plugin directory (`"cliPluginsExtraDirs":
+["/opt/homebrew/lib/docker/cli-plugins"]` in `~/.docker/config.json`):
 
 ```sh
-docker compose up -d --build
+docker compose up -d --build     # API on 127.0.0.1:8001, DBs on 5435/5436
+docker logs -f sms_api           # API logs
+docker exec -it sms_db psql -U sms -d sms   # SQL shell, no host psql needed
 ```
+
+The image copies the source in rather than mounting it, so rebuild
+(`docker compose up -d --build`) after backend changes.
 
 Common commands (run inside the `api` container):
 
