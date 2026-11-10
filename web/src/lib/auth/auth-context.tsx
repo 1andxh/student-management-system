@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { createContext, use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { toast } from "../../components/ui/toast";
+import { clearToasts, toast } from "../../components/ui/toast";
 import { api, onSessionExpired, session, unwrap, type Role, type User } from "../api";
 
 export type AuthState =
@@ -70,6 +70,10 @@ export function AuthProvider({ queryClient, children }: { queryClient: QueryClie
   const endSession = useCallback(
     (signedOut: boolean) => {
       session.clear();
+      // Toasts go too: error toasts never time out and can name students,
+      // and an Undo would act under whoever signs in next (security review
+      // F2, ADR 0032). A message about the session ending is added after.
+      clearToasts();
       void queryClient.cancelQueries();
       queryClient.clear();
       setState({ status: "anonymous", signedOut });

@@ -23,6 +23,9 @@ export interface ToastContent {
   /** What happened, in the past tense: "Grace Hopper assigned to 7A". */
   title: string;
   description?: string;
+  /** One follow-up action, typically "Undo" (an undo window is how a quick
+   *  destructive action stays forgiving without a confirm dialog). */
+  action?: { label: string; onAction: () => void };
 }
 
 const queue = new ToastQueue<ToastContent>({ maxVisibleToasts: 3 });
@@ -33,7 +36,9 @@ const queue = new ToastQueue<ToastContent>({ maxVisibleToasts: 3 });
  * is worse than none. Returns a key for closing it early.
  */
 export function toast(content: ToastContent): string {
-  return queue.add(content, content.tone === "error" ? {} : { timeout: 5000 });
+  // An action needs time to be found and used: 8s rather than 5.
+  const timeout = content.tone === "error" ? undefined : content.action ? 8000 : 5000;
+  return queue.add(content, timeout ? { timeout } : {});
 }
 
 export function closeToast(key: string) {
@@ -78,6 +83,17 @@ export function Toaster() {
                 </Text>
               )}
             </AriaToastContent>
+            {item.content.action && (
+              <AriaButton
+                onPress={() => {
+                  item.content.action?.onAction();
+                  queue.close(item.key);
+                }}
+                className="-my-1 h-7 shrink-0 rounded-md px-2.5 text-small font-semibold text-accent-ink transition-colors duration-150 ease-soft data-hovered:bg-accent-tint pointer-coarse:h-11"
+              >
+                {item.content.action.label}
+              </AriaButton>
+            )}
             <AriaButton
               slot="close"
               aria-label="Dismiss"

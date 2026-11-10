@@ -61,3 +61,18 @@ test("a confirmed logout stays quiet", async () => {
   expect(apiPost).toHaveBeenCalledWith("/auth/logout");
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
+
+test("ending the session clears toasts, so the next person doesn't see them", async () => {
+  // Error toasts never time out and name students ("Couldn't save Grace's
+  // score"); one with an Undo would act under whoever signs in next. On a
+  // shared computer they must go with the session (security review F2).
+  const { toast } = await import("../../components/ui/toast");
+  apiPost.mockResolvedValue({ response: new Response(null, { status: 204 }) });
+  await renderProvider();
+  toast({ tone: "error", title: "Couldn’t save Grace’s score" });
+  expect(await screen.findByText("Couldn’t save Grace’s score")).toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole("button", { name: "Log out" }));
+
+  expect(screen.queryByText("Couldn’t save Grace’s score")).not.toBeInTheDocument();
+});
