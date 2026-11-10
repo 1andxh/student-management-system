@@ -166,6 +166,7 @@ async def main() -> None:
             EnrollmentRepository(session),
             ClassRepository(session),
             TeacherRepository(session),
+            AuditService(AuditLogRepository(session)),
         )
 
         # An ADMIN, not a SUPER_ADMIN — this is the account the frontend

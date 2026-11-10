@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 
 from sms.core.repository import AbstractRepository
 from sms.domains.assessments.exceptions import (
@@ -66,6 +67,7 @@ class FakeAssessmentRepository(AbstractRepository[Assessment]):
 
     def __init__(self) -> None:
         self._assessments: dict[UUID, Assessment] = {}
+        self.graded_assessment_ids: set[UUID] = set()
         self._sequence = 0
 
     async def add(self, entity: Assessment) -> Assessment:
@@ -96,6 +98,16 @@ class FakeAssessmentRepository(AbstractRepository[Assessment]):
         results.sort(key=lambda a: a.created_at, reverse=True)
         return results[offset : offset + limit], len(results)
 
+    async def highest_score(self, assessment_id: UUID) -> Decimal | None:
+        # Mirrors AssessmentRepository.highest_score; none of the unit tests
+        # attach grades through this fake.
+        return None
+
+    async def has_grades(self, assessment_id: UUID) -> bool:
+        # Mirrors AssessmentRepository.has_grades. Tests that need grades
+        # attached register them here; none of the delete tests do.
+        return assessment_id in self.graded_assessment_ids
+
     async def remove(self, entity: Assessment) -> None:
         self._assessments.pop(entity.id, None)
 
@@ -124,8 +136,9 @@ class FakeGradeRepository(AbstractRepository[Grade]):
         self._grades: dict[UUID, Grade] = {}
         self._assessment_repository = assessment_repository
         self._sequence = 0
+        self.rolled_back = False
 
-    async def add(self, entity: Grade) -> Grade:
+    async def add(self, entity: Grade, *, commit: bool = True) -> Grade:
         for existing_id, existing in self._grades.items():
             if existing_id == entity.id:
                 continue
@@ -173,8 +186,15 @@ class FakeGradeRepository(AbstractRepository[Grade]):
         results.sort(key=lambda g: g.graded_at, reverse=True)
         return results[offset : offset + limit], len(results)
 
-    async def remove(self, entity: Grade) -> None:
+    async def remove(self, entity: Grade, *, commit: bool = True) -> None:
         self._grades.pop(entity.id, None)
+
+    async def commit(self) -> None:
+        pass
+
+    async def rollback(self) -> None:
+        # No real transaction to undo; tests assert it was asked for.
+        self.rolled_back = True
 
     async def get_by_assessment_and_student(
         self, assessment_id: UUID, student_id: UUID
@@ -456,6 +476,17 @@ def assessment_service(
     )
 
 
+class FakeAuditService:
+    """Records what GradeService asks to audit (the real one writes
+    AuditLog rows in the same transaction; ADR 0011, 0032)."""
+
+    def __init__(self) -> None:
+        self.entries: list[dict] = []
+
+    async def record(self, **entry: object) -> None:
+        self.entries.append(entry)
+
+
 @pytest.fixture
 def grade_service(
     grade_repository: FakeGradeRepository,
@@ -472,6 +503,7 @@ def grade_service(
         enrollment_repository=enrollment_repository,
         class_repository=class_repository,
         teacher_repository=teacher_repository,
+        audit_service=FakeAuditService(),
     )
 
 
@@ -1869,3 +1901,188 @@ async def test_get_class_gradebook_as_admin_succeeds_regardless_of_ownership(
     gradebook = await grade_service.get_class_gradebook(admin_user, someone_elses_class.id)
 
     assert gradebook.class_id == someone_elses_class.id
+
+
+# ---------------------------------------------------------------------------
+# GradeService.set_score — insert race
+# ---------------------------------------------------------------------------
+
+
+class RacingGradeRepository(FakeGradeRepository):
+    """Injects the one race set_score must survive: on its first add() of a
+    brand-new grade, a rival request has already inserted the same
+    (assessment, student) grade, so the insert loses the uniqueness race and
+    raises IntegrityError. The service's get_by_assessment_and_student
+    pre-check ran *before* this and saw nothing, which is exactly the window
+    docs/adr/0004 says the pre-check narrows but doesn't close."""
+
+    def __init__(self, assessment_repository: FakeAssessmentRepository, rival_score: Decimal) -> None:
+        super().__init__(assessment_repository)
+        self._rival_score = rival_score
+        self._raced = False
+        self.rival: Grade | None = None
+
+    async def add(self, entity: Grade, *, commit: bool = True) -> Grade:
+        if not self._raced and entity.id is None:
+            self._raced = True
+            rival = Grade(
+                assessment_id=entity.assessment_id,
+                student_id=entity.student_id,
+                score=self._rival_score,
+            )
+            self.rival = await super().add(rival)
+            raise IntegrityError("duplicate grade", params=None, orig=Exception())
+        return await super().add(entity)
+
+
+async def test_set_score_losing_insert_race_updates_the_rivals_grade_instead_of_raising(
+    assessment_repository: FakeAssessmentRepository,
+    student_repository: FakeStudentRepository,
+    enrollment_repository: FakeEnrollmentRepository,
+    class_repository: FakeClassRepository,
+    teacher_repository: FakeTeacherRepository,
+    admin_user: User,
+    assessment: Assessment,
+    student: Student,
+    active_enrollment: Enrollment,
+) -> None:
+    racing_repository = RacingGradeRepository(assessment_repository, rival_score=Decimal("40.00"))
+    service = GradeService(
+        repository=racing_repository,
+        assessment_repository=assessment_repository,
+        student_repository=student_repository,
+        enrollment_repository=enrollment_repository,
+        class_repository=class_repository,
+        teacher_repository=teacher_repository,
+        audit_service=FakeAuditService(),
+    )
+
+    grade, created = await service.set_score(
+        admin_user, assessment.id, student.id, Decimal("90.00")
+    )
+
+    assert racing_repository.rival is not None  # the race really was injected
+    # The caller's score wins, applied onto the rival's row, not a second row.
+    assert grade.id == racing_repository.rival.id
+    assert grade.score == Decimal("90.00")
+    # A request that lost the insert race ended up updating, so it is not a create.
+    assert created is False
+    all_grades, total = await racing_repository.list(limit=50, offset=0)
+    assert total == 1
+    assert all_grades[0].score == Decimal("90.00")
+
+
+# ---------------------------------------------------------------------------
+# GradeService.set_score — the other races (security review F3, ADR 0032)
+# ---------------------------------------------------------------------------
+
+
+class _ConstraintError(Exception):
+    """Stands in for asyncpg's error: carries the violated constraint's name,
+    which is what GradeService routes IntegrityErrors by."""
+
+    def __init__(self, constraint_name: str) -> None:
+        super().__init__(constraint_name)
+        self.constraint_name = constraint_name
+
+
+def _service_with(repository: FakeGradeRepository, audit: object, **repos: object) -> GradeService:
+    return GradeService(repository=repository, audit_service=audit, **repos)  # type: ignore[arg-type]
+
+
+async def test_set_score_after_a_concurrent_clear_creates_instead_of_failing(
+    assessment_repository: FakeAssessmentRepository,
+    student_repository: FakeStudentRepository,
+    enrollment_repository: FakeEnrollmentRepository,
+    class_repository: FakeClassRepository,
+    teacher_repository: FakeTeacherRepository,
+    admin_user: User,
+    assessment: Assessment,
+    student: Student,
+    active_enrollment: Enrollment,
+) -> None:
+    # This request read the existing grade; another request cleared it
+    # before this UPDATE ran, so the UPDATE matches no row (StaleDataError).
+    # "This cell = score" is still achievable: create it rather than 500.
+    class ClearedMidUpdate(FakeGradeRepository):
+        cleared = False
+
+        async def add(self, entity: Grade, *, commit: bool = True) -> Grade:
+            if entity.id is not None and not self.cleared:
+                self.cleared = True
+                await self.remove(entity)
+                raise StaleDataError("UPDATE statement on table 'grades' expected to update 1 row(s); 0 were matched.")
+            return await super().add(entity, commit=commit)
+
+    repository = ClearedMidUpdate(assessment_repository)
+    await repository.add(Grade(assessment_id=assessment.id, student_id=student.id, score=Decimal("10.00")))
+    service = _service_with(
+        repository, FakeAuditService(),
+        assessment_repository=assessment_repository, student_repository=student_repository,
+        enrollment_repository=enrollment_repository, class_repository=class_repository, teacher_repository=teacher_repository,
+    )
+
+    grade, created = await service.set_score(admin_user, assessment.id, student.id, Decimal("15.00"))
+
+    assert created is True
+    assert grade.score == Decimal("15.00")
+    _, total = await repository.list(limit=50, offset=0)
+    assert total == 1
+
+
+async def test_set_score_reports_a_vanished_assessment_not_a_duplicate(
+    assessment_repository: FakeAssessmentRepository,
+    student_repository: FakeStudentRepository,
+    enrollment_repository: FakeEnrollmentRepository,
+    class_repository: FakeClassRepository,
+    teacher_repository: FakeTeacherRepository,
+    admin_user: User,
+    assessment: Assessment,
+    student: Student,
+    active_enrollment: Enrollment,
+) -> None:
+    # The assessment was deleted between the checks and the insert: the
+    # foreign key fails. That is "assessment not found", not the
+    # misleading "this student already has a grade".
+    class FkFails(FakeGradeRepository):
+        async def add(self, entity: Grade, *, commit: bool = True) -> Grade:
+            raise IntegrityError("insert", params=None, orig=_ConstraintError("grades_assessment_id_fkey"))
+
+    service = _service_with(
+        FkFails(assessment_repository), FakeAuditService(),
+        assessment_repository=assessment_repository, student_repository=student_repository,
+        enrollment_repository=enrollment_repository, class_repository=class_repository, teacher_repository=teacher_repository,
+    )
+
+    with pytest.raises(AssessmentNotFoundError):
+        await service.set_score(admin_user, assessment.id, student.id, Decimal("15.00"))
+
+
+async def test_a_failed_audit_write_rolls_the_score_back(
+    assessment_repository: FakeAssessmentRepository,
+    student_repository: FakeStudentRepository,
+    enrollment_repository: FakeEnrollmentRepository,
+    class_repository: FakeClassRepository,
+    teacher_repository: FakeTeacherRepository,
+    admin_user: User,
+    assessment: Assessment,
+    student: Student,
+    active_enrollment: Enrollment,
+) -> None:
+    # The score and its audit entry commit together or not at all (ADR
+    # 0011's pattern): a change that left no record would defeat the point.
+    class FailingAudit:
+        async def record(self, **entry: object) -> None:
+            raise RuntimeError("audit log unavailable")
+
+    repository = FakeGradeRepository(assessment_repository)
+    service = _service_with(
+        repository, FailingAudit(),
+        assessment_repository=assessment_repository, student_repository=student_repository,
+        enrollment_repository=enrollment_repository, class_repository=class_repository, teacher_repository=teacher_repository,
+    )
+
+    with pytest.raises(RuntimeError):
+        await service.set_score(admin_user, assessment.id, student.id, Decimal("15.00"))
+
+    assert repository.rolled_back is True

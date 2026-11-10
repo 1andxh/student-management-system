@@ -1,8 +1,13 @@
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 
+from sms.domains.audit.service import AuditService
 from sms.domains.assessments.exceptions import (
+    AssessmentMaxBelowScoresError,
+    AssessmentHasGradesError,
     AssessmentNotFoundError,
     GradeAlreadyExistsError,
     GradeNotFoundError,
@@ -29,6 +34,13 @@ from sms.domains.students.exceptions import StudentNotFoundError
 from sms.domains.students.repository import StudentRepository
 from sms.domains.teachers.repository import TeacherRepository
 from sms.domains.users.models import User, UserRole
+
+
+def _constraint_name(exc: IntegrityError) -> str | None:
+    """The violated constraint's name, from the driver error under
+    SQLAlchemy's wrapper (the same approach as the timetable domain)."""
+    orig = exc.orig
+    return getattr(orig, "constraint_name", None) or getattr(getattr(orig, "__cause__", None), "constraint_name", None)
 
 
 class AssessmentService:
@@ -130,6 +142,15 @@ class AssessmentService:
                 raise ClassNotFoundError()
             await self._check_owns_class(current_user, new_class)
 
+        # Lowering the maximum below a score already given would leave that
+        # score above it (averages over 100%). Refuse; the caller lowers the
+        # score first (security review F5, docs/adr/0032).
+        new_max = updates.get("max_score")
+        if new_max is not None and new_max < assessment.max_score:
+            highest = await self._repository.highest_score(assessment_id)
+            if highest is not None and highest > new_max:
+                raise AssessmentMaxBelowScoresError()
+
         for field, value in updates.items():
             setattr(assessment, field, value)
         return await self._repository.add(assessment)
@@ -144,7 +165,17 @@ class AssessmentService:
             raise NotYourClassError()
         await self._check_owns_class(current_user, cls)
 
-        await self._repository.remove(assessment)
+        # Grades reference the assessment ON DELETE RESTRICT (academic
+        # records). Report that as a 409 the caller can act on, instead of
+        # letting the database refuse it as a 500. The pre-check narrows the
+        # window; the constraint closes it (a grade added in between), and
+        # both surface as the same error (docs/adr/0004's pattern).
+        if await self._repository.has_grades(assessment_id):
+            raise AssessmentHasGradesError()
+        try:
+            await self._repository.remove(assessment)
+        except IntegrityError as exc:
+            raise AssessmentHasGradesError() from exc
 
 
 class GradeService:
@@ -166,6 +197,7 @@ class GradeService:
         enrollment_repository: EnrollmentRepository,
         class_repository: ClassRepository,
         teacher_repository: TeacherRepository,
+        audit_service: AuditService,
     ) -> None:
         self._repository = repository
         self._assessment_repository = assessment_repository
@@ -173,6 +205,7 @@ class GradeService:
         self._enrollment_repository = enrollment_repository
         self._class_repository = class_repository
         self._teacher_repository = teacher_repository
+        self._audit = audit_service
 
     async def _get_my_student_id(self, current_user: User) -> UUID | None:
         my_student = await self._student_repository.get_by_user_id(current_user.id)
@@ -189,6 +222,47 @@ class GradeService:
         cls = await self._class_repository.get(assessment.class_id)
         if my_teacher_id is None or cls is None or cls.teacher_id != my_teacher_id:
             raise NotYourClassError()
+
+    async def _write_audited(
+        self,
+        current_user: User,
+        grade: Grade,
+        action: str,
+        before: Decimal | None,
+        *,
+        delete: bool = False,
+    ) -> Grade:
+        """Write one grade change and its audit entry in one transaction
+        (docs/adr/0011's pattern, applied to grades in docs/adr/0032): both
+        are flushed, then committed together, so a change can never be
+        durable without its record. Records who, and the score before and
+        after; a cleared grade has no "after", a new one no "before"."""
+        def snapshot(score: Decimal | None) -> dict | None:
+            if score is None:
+                return None
+            return {
+                "assessment_id": str(grade.assessment_id),
+                "student_id": str(grade.student_id),
+                "score": f"{Decimal(score):.2f}",
+            }
+
+        try:
+            if delete:
+                await self._repository.remove(grade, commit=False)
+            else:
+                grade = await self._repository.add(grade, commit=False)
+            await self._audit.record(
+                actor_user_id=current_user.id,
+                action=action,
+                before=snapshot(before),
+                after=None if delete else snapshot(grade.score),
+                commit=False,
+            )
+            await self._repository.commit()
+        except Exception:
+            await self._repository.rollback()
+            raise
+        return grade
 
     async def create(self, current_user: User, data: GradeCreate) -> Grade:
         assessment = await self._assessment_repository.get(data.assessment_id)
@@ -220,7 +294,7 @@ class GradeService:
             assessment_id=data.assessment_id, student_id=data.student_id, score=data.score
         )
         try:
-            return await self._repository.add(grade)
+            return await self._write_audited(current_user, grade, "grade.created", before=None)
         except IntegrityError as exc:
             raise GradeAlreadyExistsError() from exc
 
@@ -328,8 +402,107 @@ class GradeService:
         if data.score > assessment.max_score:
             raise ScoreExceedsMaxScoreError()
 
+        before = grade.score
         grade.score = data.score
-        return await self._repository.add(grade)
+        return await self._write_audited(current_user, grade, "grade.updated", before=before)
+
+    async def set_score(
+        self, current_user: User, assessment_id: UUID, student_id: UUID, score: Decimal
+    ) -> tuple[Grade, bool]:
+        """Create-or-update one gradebook cell (PUT /assessments/{id}/grades/
+        {student_id}, docs/adr/0032). Returns the grade and whether it was
+        created, so the router can answer 201 vs 200. Audited, atomically.
+
+        Built for a grid editor that only knows (assessment, student), never
+        a grade id: no create-vs-update branching on the client, and two
+        tabs filling the same empty cell can't produce a duplicate 409.
+
+        Check order is part of the contract: assessment exists → caller
+        teaches its class → student exists → score within max → (creating
+        only) student actively enrolled. Max score comes before enrollment
+        here, unlike create(): the score is the thing being set, so its own
+        validity is reported first."""
+        assessment = await self._assessment_repository.get(assessment_id)
+        if assessment is None:
+            raise AssessmentNotFoundError()
+        await self._check_owns_assessments_class(current_user, assessment)
+
+        if await self._student_repository.get(student_id) is None:
+            raise StudentNotFoundError()
+        if score > assessment.max_score:
+            raise ScoreExceedsMaxScoreError()
+
+        # Two attempts: a concurrent request can change the cell between our
+        # read and our write. Each way that happens has one right answer,
+        # and the second attempt re-reads and takes it (security review F3).
+        for _ in range(2):
+            existing = await self._repository.get_by_assessment_and_student(assessment_id, student_id)
+            if existing is not None:
+                # Updating doesn't re-check enrollment, same as PATCH
+                # /grades/{id}: a grade recorded while enrolled stays
+                # correctable after a drop.
+                before = existing.score
+                existing.score = score
+                try:
+                    grade = await self._write_audited(current_user, existing, "grade.updated", before=before)
+                    return grade, False
+                except StaleDataError:
+                    # Cleared by another request after we read it: the UPDATE
+                    # matched no row. Re-read; it's now a create.
+                    continue
+
+            enrollment = await self._enrollment_repository.get_by_student_and_class(
+                student_id, assessment.class_id
+            )
+            if enrollment is None or enrollment.status != EnrollmentStatus.ACTIVE:
+                raise StudentNotEnrolledError()
+            try:
+                grade = await self._write_audited(
+                    current_user,
+                    Grade(assessment_id=assessment_id, student_id=student_id, score=score),
+                    "grade.created",
+                    before=None,
+                )
+                return grade, True
+            except IntegrityError as exc:
+                constraint = _constraint_name(exc)
+                # Something it pointed at was deleted mid-request: say what.
+                if constraint == "grades_assessment_id_fkey":
+                    raise AssessmentNotFoundError() from exc
+                if constraint == "grades_student_id_fkey":
+                    raise StudentNotFoundError() from exc
+                # Otherwise (uq_grades_assessment_student, or unattributable):
+                # a concurrent request inserted this cell first. Re-read and
+                # apply this score to its row — "this cell = score" is still
+                # achievable, so a 409 would be the wrong answer.
+                continue
+
+        # The cell kept changing under us twice: report the conflict.
+        raise GradeAlreadyExistsError()
+
+    async def clear_score(self, current_user: User, assessment_id: UUID, student_id: UUID) -> None:
+        """Make one gradebook cell ungraded (DELETE /assessments/{id}/grades/
+        {student_id}, docs/adr/0032). Idempotent: already ungraded is fine.
+        Audited, atomically.
+
+        Same assessment-exists and class-ownership checks as set_score, so
+        clearing is never easier than entering. And only while the student
+        is actively enrolled: re-entering a grade needs an active enrollment,
+        so this keeps every clear reversible (security review F1)."""
+        assessment = await self._assessment_repository.get(assessment_id)
+        if assessment is None:
+            raise AssessmentNotFoundError()
+        await self._check_owns_assessments_class(current_user, assessment)
+
+        grade = await self._repository.get_by_assessment_and_student(assessment_id, student_id)
+        if grade is None:
+            return
+        enrollment = await self._enrollment_repository.get_by_student_and_class(
+            student_id, assessment.class_id
+        )
+        if enrollment is None or enrollment.status != EnrollmentStatus.ACTIVE:
+            raise StudentNotEnrolledError()
+        await self._write_audited(current_user, grade, "grade.cleared", before=grade.score, delete=True)
 
     async def _check_owns_class(self, current_user: User, cls: Class) -> None:
         # Distinct from _check_owns_assessments_class above — that one

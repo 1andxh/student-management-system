@@ -811,6 +811,30 @@ async def test_delete_assessment_happy_path(
     assert follow_up.status_code == 404
 
 
+async def test_delete_assessment_with_grades_returns_409_and_keeps_both(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    # Grades reference their assessment with ON DELETE RESTRICT: they are
+    # academic records and must not vanish as a side effect. Deleting a
+    # graded assessment used to hit that constraint as an unhandled
+    # IntegrityError (a 500). It's a conflict the caller can resolve —
+    # clear the grades first — so it must say so.
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-delete-graded@example.com")
+    assessment = await client.post("/assessments", json=make_assessment_payload(klass.id), headers=headers)
+    assessment_id = assessment.json()["id"]
+    await client.put(f"/assessments/{assessment_id}/grades/{student.id}", json={"score": "10.00"}, headers=headers)
+
+    response = await client.delete(f"/assessments/{assessment_id}", headers=headers)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "This assessment has grades. Clear them before deleting it."
+    gradebook = await client.get(f"/classes/{klass.id}/gradebook", headers=headers)
+    assert gradebook.json()["students"][0]["scores"][assessment_id] == "10.00"
+
+
 async def test_delete_assessment_missing_returns_404(
     client: AsyncClient, make_manage_headers: Callable[..., Awaitable[dict[str, str]]]
 ) -> None:
@@ -1526,3 +1550,735 @@ async def test_patch_grade_as_teacher_not_owning_class_returns_403(
     )
 
     assert response.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# PUT /assessments/{assessment_id}/grades/{student_id}
+# ---------------------------------------------------------------------------
+
+
+async def test_put_grade_creates_when_none_exists_returns_201(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-create@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+    assessment_id = assessment.json()["id"]
+
+    response = await client.put(
+        f"/assessments/{assessment_id}/grades/{student.id}",
+        json={"score": "85.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["assessment_id"] == assessment_id
+    assert body["student_id"] == str(student.id)
+    assert body["score"] == "85.00"
+    assert "id" in body
+    assert "graded_at" in body
+
+
+async def test_put_grade_updates_when_exists_returns_200_with_same_id(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-update@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+    assessment_id = assessment.json()["id"]
+    created = await client.post(
+        "/grades", json=make_grade_payload(assessment_id, student.id), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment_id}/grades/{student.id}",
+        json={"score": "92.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == created.json()["id"]
+    assert body["score"] == "92.00"
+
+    follow_up = await client.get(f"/grades/{created.json()['id']}", headers=headers)
+    assert follow_up.json()["score"] == "92.00"
+
+
+async def test_put_grade_shows_up_in_gradebook_cell(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-gradebook@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+    assessment_id = assessment.json()["id"]
+
+    await client.put(
+        f"/assessments/{assessment_id}/grades/{student.id}",
+        json={"score": "77.50"},
+        headers=headers,
+    )
+
+    gradebook = await client.get(f"/classes/{klass.id}/gradebook", headers=headers)
+    assert gradebook.status_code == 200
+    row = next(r for r in gradebook.json()["students"] if r["student_id"] == str(student.id))
+    assert row["scores"][assessment_id] == "77.50"
+
+
+async def test_put_grade_missing_assessment_returns_404(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, _klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-no-assessment@example.com")
+
+    response = await client.put(
+        f"/assessments/{uuid4()}/grades/{student.id}", json={"score": "10.00"}, headers=headers
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Assessment not found."
+
+
+async def test_put_grade_missing_student_returns_404(
+    client: AsyncClient,
+    make_class_instance: Callable[..., Awaitable[Class]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    klass = await make_class_instance()
+    headers = await make_manage_headers(email="admin-put-no-student@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{uuid4()}",
+        json={"score": "10.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Student not found."
+
+
+async def test_put_grade_score_exceeds_max_score_returns_409(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-exceeds@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id, max_score="50.00"), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "75.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Score cannot exceed the assessment's max score."
+
+
+async def test_put_grade_update_score_exceeds_max_score_returns_409_and_keeps_old_score(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-exceeds-upd@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id, max_score="50.00"), headers=headers
+    )
+    assessment_id = assessment.json()["id"]
+    created = await client.post(
+        "/grades",
+        json=make_grade_payload(assessment_id, student.id, score="30.00"),
+        headers=headers,
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment_id}/grades/{student.id}",
+        json={"score": "75.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+    follow_up = await client.get(f"/grades/{created.json()['id']}", headers=headers)
+    assert follow_up.json()["score"] == "30.00"
+
+
+async def test_put_grade_negative_score_returns_422(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-negative@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "-1.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+
+
+async def test_put_grade_create_for_unenrolled_student_returns_409(
+    client: AsyncClient,
+    make_student: Callable[..., Awaitable[Student]],
+    make_class_instance: Callable[..., Awaitable[Class]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    # deliberately no Enrollment created for this student/class pair
+    student = await make_student()
+    klass = await make_class_instance()
+    headers = await make_manage_headers(email="admin-put-unenrolled@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "50.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+    assert (
+        response.json()["detail"]
+        == "This student is not actively enrolled in this assessment's class."
+    )
+
+
+async def test_put_grade_create_for_dropped_student_returns_409(
+    client: AsyncClient,
+    make_student: Callable[..., Awaitable[Student]],
+    make_class_instance: Callable[..., Awaitable[Class]],
+    make_enrollment: Callable[..., Awaitable[Enrollment]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student = await make_student()
+    klass = await make_class_instance()
+    await make_enrollment(student.id, klass.id, status=EnrollmentStatus.DROPPED)
+    headers = await make_manage_headers(email="admin-put-dropped@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "50.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+
+
+async def test_put_grade_update_skips_enrollment_recheck(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    db_session: AsyncSession,
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    # Matches PATCH /grades/{id}: once a grade exists, it can still be
+    # corrected after the student's enrollment is no longer active.
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-put-recheck@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+    assessment_id = assessment.json()["id"]
+    created = await client.post(
+        "/grades", json=make_grade_payload(assessment_id, student.id), headers=headers
+    )
+    await db_session.execute(
+        update(Enrollment)
+        .where(Enrollment.student_id == student.id, Enrollment.class_id == klass.id)
+        .values(status=EnrollmentStatus.DROPPED)
+    )
+    await db_session.commit()
+
+    response = await client.put(
+        f"/assessments/{assessment_id}/grades/{student.id}",
+        json={"score": "99.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == created.json()["id"]
+    assert response.json()["score"] == "99.00"
+
+
+async def test_put_grade_check_order_ownership_before_student_existence(
+    client: AsyncClient,
+    make_class_instance: Callable[..., Awaitable[Class]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_teacher_with_headers: Callable[..., Awaitable[tuple[Teacher, dict[str, str]]]],
+) -> None:
+    # A non-owning teacher probing with a nonexistent student id must get
+    # 403, not 404 — otherwise student existence leaks across classes.
+    klass = await make_class_instance()  # owned by an unrelated teacher
+    admin_headers = await make_manage_headers(email="admin-put-order-own@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=admin_headers
+    )
+    _teacher, teacher_headers = await make_teacher_with_headers()
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{uuid4()}",
+        json={"score": "10.00"},
+        headers=teacher_headers,
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "You do not teach this class."
+
+
+async def test_put_grade_check_order_student_existence_before_max_score(
+    client: AsyncClient,
+    make_class_instance: Callable[..., Awaitable[Class]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    klass = await make_class_instance()
+    headers = await make_manage_headers(email="admin-put-order-student@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id, max_score="50.00"), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{uuid4()}",
+        json={"score": "75.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Student not found."
+
+
+async def test_put_grade_check_order_max_score_before_enrollment(
+    client: AsyncClient,
+    make_student: Callable[..., Awaitable[Student]],
+    make_class_instance: Callable[..., Awaitable[Class]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    # Both rules are violated (not enrolled AND score too high); the
+    # max-score message must win per the contract's check order.
+    student = await make_student()
+    klass = await make_class_instance()
+    headers = await make_manage_headers(email="admin-put-order-score@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id, max_score="50.00"), headers=headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "75.00"},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Score cannot exceed the assessment's max score."
+
+
+async def test_put_grade_as_student_role_returns_403(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    admin_headers = await make_manage_headers(email="admin-put-student-role@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=admin_headers
+    )
+    student_headers = await make_manage_headers(
+        role=UserRole.STUDENT, email="student-put-role@example.com"
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "10.00"},
+        headers=student_headers,
+    )
+
+    assert response.status_code == 403
+
+
+async def test_put_grade_as_teacher_who_owns_class_succeeds(
+    client: AsyncClient,
+    make_student: Callable[..., Awaitable[Student]],
+    make_class_for_teacher: Callable[..., Awaitable[Class]],
+    make_enrollment: Callable[..., Awaitable[Enrollment]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_teacher_with_headers: Callable[..., Awaitable[tuple[Teacher, dict[str, str]]]],
+) -> None:
+    teacher, teacher_headers = await make_teacher_with_headers()
+    owned_class = await make_class_for_teacher(teacher.id)
+    student = await make_student()
+    await make_enrollment(student.id, owned_class.id, status=EnrollmentStatus.ACTIVE)
+    admin_headers = await make_manage_headers(email="admin-put-teacher-own@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(owned_class.id), headers=admin_headers
+    )
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "88.00"},
+        headers=teacher_headers,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["score"] == "88.00"
+
+
+async def test_put_grade_as_teacher_not_owning_class_returns_403(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_teacher_with_headers: Callable[..., Awaitable[tuple[Teacher, dict[str, str]]]],
+) -> None:
+    student, klass = enrolled_setup  # klass is owned by an unrelated teacher
+    admin_headers = await make_manage_headers(email="admin-put-teacher-notown@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=admin_headers
+    )
+    _teacher, teacher_headers = await make_teacher_with_headers()
+
+    response = await client.put(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}",
+        json={"score": "10.00"},
+        headers=teacher_headers,
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "You do not teach this class."
+
+
+# ---------------------------------------------------------------------------
+# DELETE /assessments/{assessment_id}/grades/{student_id}
+# ---------------------------------------------------------------------------
+
+
+async def test_delete_grade_removes_it_returns_204_and_gradebook_cell_is_null(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-del-grade@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+    assessment_id = assessment.json()["id"]
+    created = await client.post(
+        "/grades", json=make_grade_payload(assessment_id, student.id), headers=headers
+    )
+
+    response = await client.delete(
+        f"/assessments/{assessment_id}/grades/{student.id}", headers=headers
+    )
+
+    assert response.status_code == 204
+
+    follow_up = await client.get(f"/grades/{created.json()['id']}", headers=headers)
+    assert follow_up.status_code == 404
+    gradebook = await client.get(f"/classes/{klass.id}/gradebook", headers=headers)
+    row = next(r for r in gradebook.json()["students"] if r["student_id"] == str(student.id))
+    assert row["scores"][assessment_id] is None
+
+
+async def test_delete_grade_when_no_grade_exists_is_idempotent_204(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-del-grade-none@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=headers
+    )
+    assessment_id = assessment.json()["id"]
+
+    first = await client.delete(
+        f"/assessments/{assessment_id}/grades/{student.id}", headers=headers
+    )
+    second = await client.delete(
+        f"/assessments/{assessment_id}/grades/{student.id}", headers=headers
+    )
+
+    assert first.status_code == 204
+    assert second.status_code == 204
+
+
+async def test_delete_grade_missing_assessment_returns_404(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, _klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-del-grade-404@example.com")
+
+    response = await client.delete(
+        f"/assessments/{uuid4()}/grades/{student.id}", headers=headers
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Assessment not found."
+
+
+async def test_delete_grade_as_student_role_returns_403(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    student, klass = enrolled_setup
+    admin_headers = await make_manage_headers(email="admin-del-grade-student@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=admin_headers
+    )
+    created = await client.post(
+        "/grades",
+        json=make_grade_payload(assessment.json()["id"], student.id),
+        headers=admin_headers,
+    )
+    student_headers = await make_manage_headers(
+        role=UserRole.STUDENT, email="student-del-grade@example.com"
+    )
+
+    response = await client.delete(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}", headers=student_headers
+    )
+
+    assert response.status_code == 403
+    still_there = await client.get(f"/grades/{created.json()['id']}", headers=admin_headers)
+    assert still_there.status_code == 200
+
+
+async def test_delete_grade_as_teacher_who_owns_class_succeeds(
+    client: AsyncClient,
+    make_student: Callable[..., Awaitable[Student]],
+    make_class_for_teacher: Callable[..., Awaitable[Class]],
+    make_enrollment: Callable[..., Awaitable[Enrollment]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_teacher_with_headers: Callable[..., Awaitable[tuple[Teacher, dict[str, str]]]],
+) -> None:
+    teacher, teacher_headers = await make_teacher_with_headers()
+    owned_class = await make_class_for_teacher(teacher.id)
+    student = await make_student()
+    await make_enrollment(student.id, owned_class.id, status=EnrollmentStatus.ACTIVE)
+    admin_headers = await make_manage_headers(email="admin-del-grade-own@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(owned_class.id), headers=admin_headers
+    )
+    created = await client.post(
+        "/grades",
+        json=make_grade_payload(assessment.json()["id"], student.id),
+        headers=admin_headers,
+    )
+
+    response = await client.delete(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}", headers=teacher_headers
+    )
+
+    assert response.status_code == 204
+    follow_up = await client.get(f"/grades/{created.json()['id']}", headers=admin_headers)
+    assert follow_up.status_code == 404
+
+
+async def test_delete_grade_as_teacher_not_owning_class_returns_403_and_keeps_grade(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_teacher_with_headers: Callable[..., Awaitable[tuple[Teacher, dict[str, str]]]],
+) -> None:
+    student, klass = enrolled_setup  # klass is owned by an unrelated teacher
+    admin_headers = await make_manage_headers(email="admin-del-grade-notown@example.com")
+    assessment = await client.post(
+        "/assessments", json=make_assessment_payload(klass.id), headers=admin_headers
+    )
+    created = await client.post(
+        "/grades",
+        json=make_grade_payload(assessment.json()["id"], student.id),
+        headers=admin_headers,
+    )
+    _teacher, teacher_headers = await make_teacher_with_headers()
+
+    response = await client.delete(
+        f"/assessments/{assessment.json()['id']}/grades/{student.id}", headers=teacher_headers
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "You do not teach this class."
+    still_there = await client.get(f"/grades/{created.json()['id']}", headers=admin_headers)
+    assert still_there.status_code == 200
+
+
+# --- Security review F4 follow-ups (docs/adr/0032) -------------------------
+
+
+async def _audit_entries(client: AsyncClient, make_user, auth_headers, action_prefix: str = "grade.") -> list[dict]:
+    """Grade entries from the audit log, as the super admin who alone can
+    read it (ADR 0011). In no reliable order: inside a test's transaction
+    Postgres's now() is the same for every row, so created_at can't order
+    them. Assert by action, not position."""
+    viewer = await make_user(role=UserRole.SUPER_ADMIN, email=f"auditor-{uuid4().hex[:8]}@example.com")
+    response = await client.get("/audit-log", params={"limit": 200}, headers=auth_headers(viewer))
+    assert response.status_code == 200, response.text
+    return [e for e in response.json() if e["action"].startswith(action_prefix)]
+
+
+async def test_setting_and_changing_a_score_is_audited(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_user,
+    auth_headers,
+) -> None:
+    # Every score change leaves a record of who, when, and old → new value
+    # (Solomon's decision on review finding F1).
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-audit-set@example.com")
+    assessment_id = (await client.post("/assessments", json=make_assessment_payload(klass.id), headers=headers)).json()["id"]
+    cell = f"/assessments/{assessment_id}/grades/{student.id}"
+
+    await client.put(cell, json={"score": "12"}, headers=headers)
+    await client.put(cell, json={"score": "15.5"}, headers=headers)
+
+    entries = await _audit_entries(client, make_user, auth_headers)
+    cell = {"assessment_id": assessment_id, "student_id": str(student.id)}
+    by_action = {e["action"]: (e["before"], e["after"]) for e in entries}
+    assert len(entries) == 2
+    assert by_action["grade.created"] == (None, {**cell, "score": "12.00"})
+    assert by_action["grade.updated"] == ({**cell, "score": "12.00"}, {**cell, "score": "15.50"})
+    assert all(e["actor_user_id"] for e in entries)
+
+
+async def test_clearing_a_score_is_audited(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_user,
+    auth_headers,
+) -> None:
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-audit-clear@example.com")
+    assessment_id = (await client.post("/assessments", json=make_assessment_payload(klass.id), headers=headers)).json()["id"]
+    cell = f"/assessments/{assessment_id}/grades/{student.id}"
+    await client.put(cell, json={"score": "9"}, headers=headers)
+
+    await client.delete(cell, headers=headers)
+
+    cleared = [e for e in await _audit_entries(client, make_user, auth_headers) if e["action"] == "grade.cleared"]
+    assert len(cleared) == 1
+    assert cleared[0]["before"] == {"assessment_id": assessment_id, "student_id": str(student.id), "score": "9.00"}
+    assert cleared[0]["after"] is None
+
+
+async def test_post_and_patch_grades_are_audited_too(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    make_user,
+    auth_headers,
+) -> None:
+    # The older routes write the same records, or the audit trail would
+    # have an unaudited side door.
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-audit-legacy@example.com")
+    assessment_id = (await client.post("/assessments", json=make_assessment_payload(klass.id), headers=headers)).json()["id"]
+    grade = await client.post("/grades", json={"assessment_id": assessment_id, "student_id": str(student.id), "score": "7"}, headers=headers)
+    await client.patch(f"/grades/{grade.json()['id']}", json={"score": "8"}, headers=headers)
+
+    actions = sorted(e["action"] for e in await _audit_entries(client, make_user, auth_headers))
+    assert actions == ["grade.created", "grade.updated"]
+
+
+async def test_clearing_an_inactive_students_score_returns_409_and_keeps_it(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    db_session: AsyncSession,
+) -> None:
+    # A grade can only be re-entered while the student is actively
+    # enrolled, so clearing is limited the same way: a clear must always be
+    # reversible (review finding F1).
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-clear-dropped@example.com")
+    assessment_id = (await client.post("/assessments", json=make_assessment_payload(klass.id), headers=headers)).json()["id"]
+    cell = f"/assessments/{assessment_id}/grades/{student.id}"
+    await client.put(cell, json={"score": "11"}, headers=headers)
+    await db_session.execute(
+        update(Enrollment)
+        .where(Enrollment.student_id == student.id, Enrollment.class_id == klass.id)
+        .values(status=EnrollmentStatus.DROPPED)
+    )
+    await db_session.commit()
+
+    response = await client.delete(cell, headers=headers)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "This student is not actively enrolled in this assessment's class."
+    gradebook = await client.get(f"/classes/{klass.id}/gradebook", headers=headers)
+    assert all(s["student_id"] != str(student.id) for s in gradebook.json()["students"])  # dropped: off the roster
+    kept = await client.get("/grades", params={"assessment_id": assessment_id}, headers=headers)
+    assert [g["score"] for g in kept.json()] == ["11.00"]
+
+
+@pytest.mark.parametrize("score", ["9.994", "1e-100000", "12345.6"])
+async def test_put_grade_rejects_scores_the_column_cannot_hold(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+    score: str,
+) -> None:
+    # The column is Numeric(6, 2): more decimals were silently rounded by
+    # Postgres, and absurd exponents could reach the driver as a 500.
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email=f"admin-precision-{uuid4().hex[:6]}@example.com")
+    assessment_id = (await client.post("/assessments", json=make_assessment_payload(klass.id), headers=headers)).json()["id"]
+
+    response = await client.put(f"/assessments/{assessment_id}/grades/{student.id}", json={"score": score}, headers=headers)
+
+    assert response.status_code == 422
+
+
+async def test_lowering_max_score_below_an_existing_score_returns_409(
+    client: AsyncClient,
+    enrolled_setup: tuple[Student, Class],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    # "Out of 20" edited to "out of 10" while someone has 18 would leave a
+    # score above its maximum (averages over 100%). Refuse, like deleting
+    # a graded assessment (review finding F5).
+    student, klass = enrolled_setup
+    headers = await make_manage_headers(email="admin-lower-max@example.com")
+    payload = {**make_assessment_payload(klass.id), "max_score": "20"}
+    assessment_id = (await client.post("/assessments", json=payload, headers=headers)).json()["id"]
+    await client.put(f"/assessments/{assessment_id}/grades/{student.id}", json={"score": "18"}, headers=headers)
+
+    too_low = await client.patch(f"/assessments/{assessment_id}", json={"max_score": "10"}, headers=headers)
+    still_fits = await client.patch(f"/assessments/{assessment_id}", json={"max_score": "18"}, headers=headers)
+
+    assert too_low.status_code == 409
+    assert too_low.json()["detail"] == "Some scores are above the new maximum. Lower them first."
+    assert still_fits.status_code == 200

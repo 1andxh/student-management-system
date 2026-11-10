@@ -16,6 +16,8 @@ from sms.domains.assessments.schemas import (
     GradeUpdate,
 )
 from sms.domains.assessments.service import AssessmentService, GradeService
+from sms.domains.audit.repository import AuditLogRepository
+from sms.domains.audit.service import AuditService
 from sms.domains.auth.dependencies import get_current_user, require_role
 from sms.domains.classes.repository import ClassRepository
 from sms.domains.enrollments.repository import EnrollmentRepository
@@ -43,6 +45,9 @@ def get_grade_service(session: AsyncSession = Depends(get_db)) -> GradeService:
         EnrollmentRepository(session),
         ClassRepository(session),
         TeacherRepository(session),
+        # Same session as the grade repository, so a grade change and its
+        # audit entry commit together (docs/adr/0011, 0032).
+        AuditService(AuditLogRepository(session)),
     )
 
 
@@ -164,3 +169,41 @@ async def update_grade(
     service: GradeService = Depends(get_grade_service),
 ) -> Grade:
     return await service.update(current_user, grade_id, data)
+
+
+# Gradebook cell endpoints (docs/adr/0032): addressed by (assessment,
+# student) — the coordinates a grid editor actually has — rather than by
+# grade id. Mounted on assessments_router, so they live under
+# /assessments/{assessment_id}/grades/{student_id}.
+@assessments_router.put(
+    "/{assessment_id}/grades/{student_id}",
+    response_model=GradeRead,
+    dependencies=[Depends(_can_manage)],
+    responses={201: {"model": GradeRead, "description": "Grade created"}},
+)
+async def set_grade_score(
+    assessment_id: UUID,
+    student_id: UUID,
+    data: GradeUpdate,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    service: GradeService = Depends(get_grade_service),
+) -> Grade:
+    grade, created = await service.set_score(current_user, assessment_id, student_id, data.score)
+    if created:
+        response.status_code = status.HTTP_201_CREATED
+    return grade
+
+
+@assessments_router.delete(
+    "/{assessment_id}/grades/{student_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(_can_manage)],
+)
+async def clear_grade_score(
+    assessment_id: UUID,
+    student_id: UUID,
+    current_user: User = Depends(get_current_user),
+    service: GradeService = Depends(get_grade_service),
+) -> None:
+    await service.clear_score(current_user, assessment_id, student_id)

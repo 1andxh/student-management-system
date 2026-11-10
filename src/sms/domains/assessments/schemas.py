@@ -36,16 +36,20 @@ class AssessmentRead(AssessmentBase):
     updated_at: datetime
 
 
+# Scores are bounded to what the column holds (Numeric(6, 2)): Postgres would
+# otherwise silently round "9.994" to 9.99, and an absurd exponent like
+# "1e-100000" failed inside the driver as a 500 (security review F4,
+# docs/adr/0032).
 class GradeCreate(BaseModel):
     assessment_id: UUID
     student_id: UUID
-    score: Decimal = Field(ge=0)
+    score: Decimal = Field(ge=0, max_digits=6, decimal_places=2)
 
 
 class GradeUpdate(BaseModel):
     # The only field — a grade update is always "set a new score", no
     # partial-update semantics needed.
-    score: Decimal = Field(ge=0)
+    score: Decimal = Field(ge=0, max_digits=6, decimal_places=2)
 
 
 class GradeRead(BaseModel):

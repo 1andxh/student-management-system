@@ -6,6 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sms.core.pagination import Pagination, pagination_params
 from sms.db.session import get_db
 from sms.domains.academic_years.repository import TermRepository
+from sms.domains.audit.repository import AuditLogRepository
+from sms.domains.audit.service import AuditService
 from sms.domains.assessments.repository import AssessmentRepository, GradeRepository
 from sms.domains.assessments.schemas import ClassGradebookRead
 from sms.domains.assessments.service import GradeService
@@ -58,6 +60,7 @@ def get_grade_service(session: AsyncSession = Depends(get_db)) -> GradeService:
         EnrollmentRepository(session),
         ClassRepository(session),
         TeacherRepository(session),
+        AuditService(AuditLogRepository(session)),
     )
 
 
