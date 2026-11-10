@@ -19,8 +19,15 @@ import { Route as AdminIndexRouteImport } from './routes/admin/index'
 import { Route as AdminPageRouteImport } from './routes/admin/$page'
 import { Route as StudentIndexRouteImport } from './routes/student/index'
 import { Route as StudentPageRouteImport } from './routes/student/$page'
+import { Route as StudentClassesRouteImport } from './routes/student/classes'
+import { Route as StudentGradesRouteImport } from './routes/student/grades'
+import { Route as StudentProfileRouteImport } from './routes/student/profile'
+import { Route as StudentTimetableRouteImport } from './routes/student/timetable'
 import { Route as TeacherIndexRouteImport } from './routes/teacher/index'
 import { Route as TeacherPageRouteImport } from './routes/teacher/$page'
+import { Route as TeacherDetailsRouteImport } from './routes/teacher/details'
+import { Route as TeacherClassesIndexRouteImport } from './routes/teacher/classes/index'
+import { Route as TeacherClassesClassIdRouteImport } from './routes/teacher/classes/$classId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -72,6 +79,26 @@ const StudentPageRoute = StudentPageRouteImport.update({
   path: '/$page',
   getParentRoute: () => StudentRouteRoute,
 } as any)
+const StudentClassesRoute = StudentClassesRouteImport.update({
+  id: '/classes',
+  path: '/classes',
+  getParentRoute: () => StudentRouteRoute,
+} as any)
+const StudentGradesRoute = StudentGradesRouteImport.update({
+  id: '/grades',
+  path: '/grades',
+  getParentRoute: () => StudentRouteRoute,
+} as any)
+const StudentProfileRoute = StudentProfileRouteImport.update({
+  id: '/profile',
+  path: '/profile',
+  getParentRoute: () => StudentRouteRoute,
+} as any)
+const StudentTimetableRoute = StudentTimetableRouteImport.update({
+  id: '/timetable',
+  path: '/timetable',
+  getParentRoute: () => StudentRouteRoute,
+} as any)
 const TeacherIndexRoute = TeacherIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -80,6 +107,21 @@ const TeacherIndexRoute = TeacherIndexRouteImport.update({
 const TeacherPageRoute = TeacherPageRouteImport.update({
   id: '/$page',
   path: '/$page',
+  getParentRoute: () => TeacherRouteRoute,
+} as any)
+const TeacherDetailsRoute = TeacherDetailsRouteImport.update({
+  id: '/details',
+  path: '/details',
+  getParentRoute: () => TeacherRouteRoute,
+} as any)
+const TeacherClassesIndexRoute = TeacherClassesIndexRouteImport.update({
+  id: '/classes/',
+  path: '/classes/',
+  getParentRoute: () => TeacherRouteRoute,
+} as any)
+const TeacherClassesClassIdRoute = TeacherClassesClassIdRouteImport.update({
+  id: '/classes/$classId',
+  path: '/classes/$classId',
   getParentRoute: () => TeacherRouteRoute,
 } as any)
 
@@ -92,10 +134,17 @@ export interface FileRoutesByFullPath {
   '/styleguide': typeof StyleguideRoute
   '/admin/$page': typeof AdminPageRoute
   '/student/$page': typeof StudentPageRoute
+  '/student/classes': typeof StudentClassesRoute
+  '/student/grades': typeof StudentGradesRoute
+  '/student/profile': typeof StudentProfileRoute
+  '/student/timetable': typeof StudentTimetableRoute
   '/teacher/$page': typeof TeacherPageRoute
+  '/teacher/details': typeof TeacherDetailsRoute
   '/admin/': typeof AdminIndexRoute
   '/student/': typeof StudentIndexRoute
   '/teacher/': typeof TeacherIndexRoute
+  '/teacher/classes/$classId': typeof TeacherClassesClassIdRoute
+  '/teacher/classes/': typeof TeacherClassesIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -103,10 +152,17 @@ export interface FileRoutesByTo {
   '/styleguide': typeof StyleguideRoute
   '/admin/$page': typeof AdminPageRoute
   '/student/$page': typeof StudentPageRoute
+  '/student/classes': typeof StudentClassesRoute
+  '/student/grades': typeof StudentGradesRoute
+  '/student/profile': typeof StudentProfileRoute
+  '/student/timetable': typeof StudentTimetableRoute
   '/teacher/$page': typeof TeacherPageRoute
+  '/teacher/details': typeof TeacherDetailsRoute
   '/admin': typeof AdminIndexRoute
   '/student': typeof StudentIndexRoute
   '/teacher': typeof TeacherIndexRoute
+  '/teacher/classes/$classId': typeof TeacherClassesClassIdRoute
+  '/teacher/classes': typeof TeacherClassesIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -118,10 +174,17 @@ export interface FileRoutesById {
   '/styleguide': typeof StyleguideRoute
   '/admin/$page': typeof AdminPageRoute
   '/student/$page': typeof StudentPageRoute
+  '/student/classes': typeof StudentClassesRoute
+  '/student/grades': typeof StudentGradesRoute
+  '/student/profile': typeof StudentProfileRoute
+  '/student/timetable': typeof StudentTimetableRoute
   '/teacher/$page': typeof TeacherPageRoute
+  '/teacher/details': typeof TeacherDetailsRoute
   '/admin/': typeof AdminIndexRoute
   '/student/': typeof StudentIndexRoute
   '/teacher/': typeof TeacherIndexRoute
+  '/teacher/classes/$classId': typeof TeacherClassesClassIdRoute
+  '/teacher/classes/': typeof TeacherClassesIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -134,10 +197,17 @@ export interface FileRouteTypes {
     | '/styleguide'
     | '/admin/$page'
     | '/student/$page'
+    | '/student/classes'
+    | '/student/grades'
+    | '/student/profile'
+    | '/student/timetable'
     | '/teacher/$page'
+    | '/teacher/details'
     | '/admin/'
     | '/student/'
     | '/teacher/'
+    | '/teacher/classes/$classId'
+    | '/teacher/classes/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -145,10 +215,17 @@ export interface FileRouteTypes {
     | '/styleguide'
     | '/admin/$page'
     | '/student/$page'
+    | '/student/classes'
+    | '/student/grades'
+    | '/student/profile'
+    | '/student/timetable'
     | '/teacher/$page'
+    | '/teacher/details'
     | '/admin'
     | '/student'
     | '/teacher'
+    | '/teacher/classes/$classId'
+    | '/teacher/classes'
   id:
     | '__root__'
     | '/'
@@ -159,10 +236,17 @@ export interface FileRouteTypes {
     | '/styleguide'
     | '/admin/$page'
     | '/student/$page'
+    | '/student/classes'
+    | '/student/grades'
+    | '/student/profile'
+    | '/student/timetable'
     | '/teacher/$page'
+    | '/teacher/details'
     | '/admin/'
     | '/student/'
     | '/teacher/'
+    | '/teacher/classes/$classId'
+    | '/teacher/classes/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -246,6 +330,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof StudentPageRouteImport
       parentRoute: typeof StudentRouteRoute
     }
+    '/student/classes': {
+      id: '/student/classes'
+      path: '/classes'
+      fullPath: '/student/classes'
+      preLoaderRoute: typeof StudentClassesRouteImport
+      parentRoute: typeof StudentRouteRoute
+    }
+    '/student/grades': {
+      id: '/student/grades'
+      path: '/grades'
+      fullPath: '/student/grades'
+      preLoaderRoute: typeof StudentGradesRouteImport
+      parentRoute: typeof StudentRouteRoute
+    }
+    '/student/profile': {
+      id: '/student/profile'
+      path: '/profile'
+      fullPath: '/student/profile'
+      preLoaderRoute: typeof StudentProfileRouteImport
+      parentRoute: typeof StudentRouteRoute
+    }
+    '/student/timetable': {
+      id: '/student/timetable'
+      path: '/timetable'
+      fullPath: '/student/timetable'
+      preLoaderRoute: typeof StudentTimetableRouteImport
+      parentRoute: typeof StudentRouteRoute
+    }
     '/teacher/': {
       id: '/teacher/'
       path: '/'
@@ -258,6 +370,27 @@ declare module '@tanstack/react-router' {
       path: '/$page'
       fullPath: '/teacher/$page'
       preLoaderRoute: typeof TeacherPageRouteImport
+      parentRoute: typeof TeacherRouteRoute
+    }
+    '/teacher/details': {
+      id: '/teacher/details'
+      path: '/details'
+      fullPath: '/teacher/details'
+      preLoaderRoute: typeof TeacherDetailsRouteImport
+      parentRoute: typeof TeacherRouteRoute
+    }
+    '/teacher/classes/': {
+      id: '/teacher/classes/'
+      path: '/classes'
+      fullPath: '/teacher/classes/'
+      preLoaderRoute: typeof TeacherClassesIndexRouteImport
+      parentRoute: typeof TeacherRouteRoute
+    }
+    '/teacher/classes/$classId': {
+      id: '/teacher/classes/$classId'
+      path: '/classes/$classId'
+      fullPath: '/teacher/classes/$classId'
+      preLoaderRoute: typeof TeacherClassesClassIdRouteImport
       parentRoute: typeof TeacherRouteRoute
     }
   }
@@ -279,11 +412,19 @@ const AdminRouteRouteWithChildren = AdminRouteRoute._addFileChildren(
 
 interface StudentRouteRouteChildren {
   StudentPageRoute: typeof StudentPageRoute
+  StudentClassesRoute: typeof StudentClassesRoute
+  StudentGradesRoute: typeof StudentGradesRoute
+  StudentProfileRoute: typeof StudentProfileRoute
+  StudentTimetableRoute: typeof StudentTimetableRoute
   StudentIndexRoute: typeof StudentIndexRoute
 }
 
 const StudentRouteRouteChildren: StudentRouteRouteChildren = {
   StudentPageRoute: StudentPageRoute,
+  StudentClassesRoute: StudentClassesRoute,
+  StudentGradesRoute: StudentGradesRoute,
+  StudentProfileRoute: StudentProfileRoute,
+  StudentTimetableRoute: StudentTimetableRoute,
   StudentIndexRoute: StudentIndexRoute,
 }
 
@@ -293,12 +434,18 @@ const StudentRouteRouteWithChildren = StudentRouteRoute._addFileChildren(
 
 interface TeacherRouteRouteChildren {
   TeacherPageRoute: typeof TeacherPageRoute
+  TeacherDetailsRoute: typeof TeacherDetailsRoute
   TeacherIndexRoute: typeof TeacherIndexRoute
+  TeacherClassesClassIdRoute: typeof TeacherClassesClassIdRoute
+  TeacherClassesIndexRoute: typeof TeacherClassesIndexRoute
 }
 
 const TeacherRouteRouteChildren: TeacherRouteRouteChildren = {
   TeacherPageRoute: TeacherPageRoute,
+  TeacherDetailsRoute: TeacherDetailsRoute,
   TeacherIndexRoute: TeacherIndexRoute,
+  TeacherClassesClassIdRoute: TeacherClassesClassIdRoute,
+  TeacherClassesIndexRoute: TeacherClassesIndexRoute,
 }
 
 const TeacherRouteRouteWithChildren = TeacherRouteRoute._addFileChildren(
