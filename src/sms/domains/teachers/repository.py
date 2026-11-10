@@ -74,6 +74,21 @@ class TeacherChangeRequestRepository(AbstractRepository[TeacherChangeRequest]):
     async def get(self, entity_id: UUID) -> TeacherChangeRequest | None:
         return await self._session.get(TeacherChangeRequest, entity_id)
 
+    # Defined *above* list(): inside a class body, annotations are evaluated
+    # as each method is defined, so after `def list` the name `list` in
+    # `tuple[list[...], int]` is that method, not the builtin, and the class
+    # fails to load ("'function' object is not subscriptable"). The
+    # list-shadowing bug CLAUDE.md warns about.
+    async def list_by_teacher_id(
+        self, teacher_id: UUID, *, limit: int, offset: int
+    ) -> tuple[list[TeacherChangeRequest], int]:
+        query = (
+            select(TeacherChangeRequest)
+            .where(TeacherChangeRequest.teacher_id == teacher_id)
+            .order_by(TeacherChangeRequest.created_at.desc())
+        )
+        return await paginate(self._session, query, limit=limit, offset=offset)
+
     async def list(self, *, limit: int, offset: int) -> tuple[list[TeacherChangeRequest], int]:
         query = select(TeacherChangeRequest).order_by(TeacherChangeRequest.created_at.desc())
         return await paginate(self._session, query, limit=limit, offset=offset)

@@ -1,12 +1,13 @@
 from collections.abc import Awaitable, Callable
-from datetime import date
-from uuid import uuid4
+from datetime import date, datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sms.domains.teachers.models import Teacher
+from sms.domains.teachers.models import Teacher, TeacherChangeRequest
 from sms.domains.users.models import User, UserRole
 
 
@@ -405,3 +406,167 @@ async def test_patch_reject_as_non_admin_returns_403(
     )
 
     assert response.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# GET /teachers/me/change-requests
+# ---------------------------------------------------------------------------
+
+
+async def test_get_my_change_requests_returns_own_across_all_statuses_newest_first(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_teacher_user: Callable[..., Awaitable[tuple[dict[str, str], Teacher, User]]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    teacher_headers, _, _ = await make_teacher_user(
+        "mine-owner@example.com", email="mine-owner-teacher@example.com"
+    )
+    admin_headers = await make_manage_headers(email="mine-admin@example.com")
+    # Only one PENDING request per teacher is allowed, so to build up history
+    # the first one has to be reviewed before the next can be submitted.
+    first = await client.post(
+        "/teachers/me/change-requests", json={"first_name": "First"}, headers=teacher_headers
+    )
+    await client.patch(
+        f"/teachers/change-requests/{first.json()['id']}/approve", headers=admin_headers
+    )
+    second = await client.post(
+        "/teachers/me/change-requests", json={"first_name": "Second"}, headers=teacher_headers
+    )
+    await client.patch(
+        f"/teachers/change-requests/{second.json()['id']}/reject", headers=admin_headers
+    )
+    third = await client.post(
+        "/teachers/me/change-requests", json={"first_name": "Third"}, headers=teacher_headers
+    )
+    # db_session wraps the whole test in one outer transaction, so
+    # server-default created_at (func.now()) is identical for all three rows;
+    # stamp distinct values directly, same trick as the assessments
+    # newest-first ordering test.
+    base = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    for offset, created in enumerate((first, second, third)):
+        await db_session.execute(
+            update(TeacherChangeRequest)
+            .where(TeacherChangeRequest.id == UUID(created.json()["id"]))
+            .values(created_at=base + timedelta(minutes=offset))
+        )
+    await db_session.commit()
+
+    response = await client.get("/teachers/me/change-requests", headers=teacher_headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [r["id"] for r in body] == [
+        third.json()["id"],
+        second.json()["id"],
+        first.json()["id"],
+    ]
+    assert [r["status"] for r in body] == ["pending", "rejected", "approved"]
+    assert response.headers["X-Total-Count"] == "3"
+
+
+async def test_get_my_change_requests_excludes_other_teachers_requests(
+    client: AsyncClient,
+    make_teacher_user: Callable[..., Awaitable[tuple[dict[str, str], Teacher, User]]],
+) -> None:
+    my_headers, my_teacher, _ = await make_teacher_user(
+        "mine-scope-a@example.com", email="mine-scope-a-teacher@example.com"
+    )
+    other_headers, _, _ = await make_teacher_user(
+        "mine-scope-b@example.com", email="mine-scope-b-teacher@example.com"
+    )
+    mine = await client.post(
+        "/teachers/me/change-requests", json={"first_name": "Mine"}, headers=my_headers
+    )
+    await client.post(
+        "/teachers/me/change-requests", json={"first_name": "Theirs"}, headers=other_headers
+    )
+
+    response = await client.get("/teachers/me/change-requests", headers=my_headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [r["id"] for r in body] == [mine.json()["id"]]
+    assert all(r["teacher_id"] == str(my_teacher.id) for r in body)
+    assert response.headers["X-Total-Count"] == "1"
+
+
+async def test_get_my_change_requests_with_no_requests_returns_empty_list(
+    client: AsyncClient,
+    make_teacher_user: Callable[..., Awaitable[tuple[dict[str, str], Teacher, User]]],
+) -> None:
+    headers, _, _ = await make_teacher_user(
+        "mine-empty@example.com", email="mine-empty-teacher@example.com"
+    )
+
+    response = await client.get("/teachers/me/change-requests", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == []
+    assert response.headers["X-Total-Count"] == "0"
+
+
+async def test_get_my_change_requests_pagination_slices_and_sets_callers_total(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_teacher_user: Callable[..., Awaitable[tuple[dict[str, str], Teacher, User]]],
+    make_manage_headers: Callable[..., Awaitable[dict[str, str]]],
+) -> None:
+    headers, _, _ = await make_teacher_user(
+        "mine-pg@example.com", email="mine-pg-teacher@example.com"
+    )
+    other_headers, _, _ = await make_teacher_user(
+        "mine-pg-other@example.com", email="mine-pg-other-teacher@example.com"
+    )
+    admin_headers = await make_manage_headers(email="mine-pg-admin@example.com")
+    created_ids: list[str] = []
+    for i in range(3):
+        created = await client.post(
+            "/teachers/me/change-requests", json={"first_name": f"Pg{i}"}, headers=headers
+        )
+        created_ids.append(created.json()["id"])
+        await client.patch(
+            f"/teachers/change-requests/{created.json()['id']}/approve", headers=admin_headers
+        )
+    # Another teacher's request must not leak into the caller's total.
+    await client.post(
+        "/teachers/me/change-requests", json={"first_name": "Other"}, headers=other_headers
+    )
+    base = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    for offset, request_id in enumerate(created_ids):
+        await db_session.execute(
+            update(TeacherChangeRequest)
+            .where(TeacherChangeRequest.id == UUID(request_id))
+            .values(created_at=base + timedelta(minutes=offset))
+        )
+    await db_session.commit()
+
+    response = await client.get(
+        "/teachers/me/change-requests", params={"limit": 2, "offset": 1}, headers=headers
+    )
+
+    assert response.status_code == 200
+    # newest-first is [Pg2, Pg1, Pg0]; offset 1 / limit 2 -> [Pg1, Pg0]
+    assert [r["id"] for r in response.json()] == [created_ids[1], created_ids[0]]
+    assert response.headers["X-Total-Count"] == "3"
+
+
+async def test_get_my_change_requests_no_linked_teacher_returns_404(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    user = await make_user(role=UserRole.TEACHER, email="mine-no-link@example.com")
+    headers = auth_headers(user)
+
+    response = await client.get("/teachers/me/change-requests", headers=headers)
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "No teacher record is linked to your account."
+
+
+async def test_get_my_change_requests_without_token_returns_401(client: AsyncClient) -> None:
+    response = await client.get("/teachers/me/change-requests")
+
+    assert response.status_code == 401

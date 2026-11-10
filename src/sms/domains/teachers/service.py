@@ -217,6 +217,16 @@ class TeacherChangeRequestService:
             # the partial unique index on models.py is the real guard.
             raise PendingChangeRequestExistsError() from exc
 
+    async def list_mine(
+        self, user_id: UUID, *, limit: int, offset: int
+    ) -> tuple[list[TeacherChangeRequest], int]:
+        """The caller's own requests, every status, newest first (docs/adr/0032).
+        Same gate as create(): the caller must have a linked Teacher record
+        (404 otherwise, ADR 0014); scoped by that record's id, so another
+        teacher's requests can't appear whatever the query parameters."""
+        teacher = await self.get_my_teacher(user_id)
+        return await self._repository.list_by_teacher_id(teacher.id, limit=limit, offset=offset)
+
     async def list_all(self, *, limit: int, offset: int) -> tuple[list[TeacherChangeRequest], int]:
         return await self._repository.list(limit=limit, offset=offset)
 

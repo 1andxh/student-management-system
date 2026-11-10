@@ -104,6 +104,22 @@ async def create_my_change_request(
     return await service.create(current_user.id, data)
 
 
+# Declared alongside POST /me/change-requests; gated the same way (any
+# authenticated user, real check = a linked Teacher record, ADR 0014).
+@router.get("/me/change-requests", response_model=list[TeacherChangeRequestRead])
+async def list_my_change_requests(
+    response: Response,
+    pagination: Pagination = Depends(pagination_params),
+    current_user: User = Depends(get_current_user),
+    service: TeacherChangeRequestService = Depends(get_change_request_service),
+) -> list[TeacherChangeRequest]:
+    items, total = await service.list_mine(
+        current_user.id, limit=pagination.limit, offset=pagination.offset
+    )
+    response.headers["X-Total-Count"] = str(total)
+    return items
+
+
 @router.get(
     "/change-requests",
     response_model=list[TeacherChangeRequestRead],
